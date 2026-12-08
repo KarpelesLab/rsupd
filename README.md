@@ -130,6 +130,22 @@ fn main() {
 A successful update **restarts** the process into the new binary by default; pass
 `.auto_restart(false)` to the builder if you'd rather apply the swap and handle the restart yourself.
 
+To take part in the restart — say, a server handing its listening sockets and open connections to
+the new process so clients never notice — install a hook. It receives a `rsupd::Restart` for the
+freshly installed binary and starts it the way you need:
+
+```rust
+    .on_restart(|restart| {
+        // Prepare, then either replace this process (same PID)…
+        //     Err(restart.exec())
+        // …or start the new one alongside it and wind down once it has taken over.
+        let child = restart.startup_delay(0).env("MYAPP_HANDOVER", "1").spawn()?;
+        hand_over_to(child)
+    })
+```
+
+A hook returning an error aborts the restart and the current process keeps running.
+
 ### 4. Verify, then ship
 
 ```sh

@@ -58,7 +58,9 @@ pub mod update;
 pub use error::{Error, Result};
 pub use manifest::{Artifact, Hash};
 pub use update::restart::honor_startup_delay;
-pub use update::{Available, HttpTransport, Transport, Updater, ZipPackageTransport};
+pub use update::{
+    Available, HttpTransport, Restart, Transport, Updater, UpdaterBuilder, ZipPackageTransport,
+};
 
 // --- Shared internals: public only with the producer (`_cli`) feature --------
 // These modules are needed by the updater internally, so they always compile,

@@ -10,12 +10,17 @@ pub mod transport;
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 
+pub use restart::Restart;
 pub use transport::{HttpTransport, Transport, ZipPackageTransport};
+
+/// A restart hook installed with [`UpdaterBuilder::on_restart`].
+type RestartHook = Arc<dyn Fn(Restart) -> Result<()> + Send + Sync>;
 
 /// How often the background updater checks for a new release.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(3600);
@@ -80,6 +85,7 @@ pub struct Updater {
     cur_git_tag: String,
     source: Source,
     auto_restart: bool,
+    restart_hook: Option<RestartHook>,
 }
 
 impl Updater {
@@ -101,6 +107,7 @@ impl Updater {
             #[cfg(feature = "github")]
             github: None,
             auto_restart: true,
+            restart_hook: None,
         }
     }
 
@@ -201,14 +208,20 @@ impl Updater {
     ///
     /// Returns `Ok(false)` when already up to date. On a successful update with
     /// auto-restart enabled this normally does not return (the process is
-    /// replaced); if restart somehow returns, the error is propagated.
+    /// replaced); if restart somehow returns, the error is propagated. With a
+    /// hook installed by [`UpdaterBuilder::on_restart`], the hook performs the
+    /// restart instead: its error is returned, and `Ok(true)` once it succeeds
+    /// (e.g. after it spawned the new process and handed over to it).
     pub fn update(&self) -> Result<bool> {
         let Some(available) = self.check()? else {
             return Ok(false);
         };
         let installed = self.install(&available)?;
         if self.auto_restart {
-            restart::restart(&installed)?;
+            match &self.restart_hook {
+                Some(hook) => hook(Restart::new(installed))?,
+                None => restart::restart(&installed)?,
+            }
         }
         Ok(true)
     }
@@ -278,6 +291,7 @@ pub struct UpdaterBuilder {
     #[cfg(feature = "github")]
     github: Option<github::GithubSource>,
     auto_restart: bool,
+    restart_hook: Option<RestartHook>,
 }
 
 impl UpdaterBuilder {
@@ -365,6 +379,36 @@ impl UpdaterBuilder {
         self
     }
 
+    /// Installs a hook that performs the restart after an update is installed,
+    /// instead of the default re-exec. The hook receives a [`Restart`] for the
+    /// freshly installed binary and starts it however the program needs — the
+    /// typical use is a server handing its sockets and live connections to the
+    /// new process:
+    ///
+    /// ```no_run
+    /// # fn hand_over(r: rsupd::Restart) -> rsupd::Result<()> { r.spawn().map(drop) }
+    /// let updater = rsupd::Updater::builder("myapp", "1.0.0")
+    ///     .fingerprint_hex("925804220841644e23b6c756b2dc3e611374d08eeb24918fcff0161401da8334")
+    ///     .on_restart(|restart| {
+    ///         // Prepare (e.g. stop accepting), then start the new process, either
+    ///         // replacing this one with `restart.exec()` or alongside it with
+    ///         // `restart.spawn()`, after which this process winds down.
+    ///         hand_over(restart.startup_delay(0))
+    ///     })
+    ///     .build();
+    /// ```
+    ///
+    /// Returning an error aborts the restart: [`Updater::update`] returns it and
+    /// the current process keeps running (the new binary is already installed on
+    /// disk). Has no effect with [`auto_restart(false)`](Self::auto_restart).
+    pub fn on_restart<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Restart) -> Result<()> + Send + Sync + 'static,
+    {
+        self.restart_hook = Some(Arc::new(hook));
+        self
+    }
+
     /// Finalizes the updater, validating required fields.
     pub fn build(self) -> Result<Updater> {
         if let Some(e) = self.build_err {
@@ -423,6 +467,7 @@ impl UpdaterBuilder {
             cur_git_tag: self.cur_git_tag,
             source,
             auto_restart: self.auto_restart,
+            restart_hook: self.restart_hook,
         })
     }
 }
