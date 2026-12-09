@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/KarpelesLab/rsupd/compare/v0.3.6...v0.3.7) - 2026-12-09
+
+### Other
+
+- document rollback on a failed restart and the skipped build
+- roll back when the restart fails, and skip that build
+- keep the previous binary until the update is committed or rolled back
+- restart hook so programs can take part in the restart
+- add an unsigned GitHub Releases mode behind the `github` feature
+
 ## [0.3.6](https://github.com/KarpelesLab/rsupd/compare/v0.3.5...v0.3.6) - 2026-10-24
 
 ### Other
