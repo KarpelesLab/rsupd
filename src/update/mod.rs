@@ -10,12 +10,13 @@ pub mod transport;
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::manifest::Manifest;
 
+pub use install::Installed;
 pub use restart::Restart;
 pub use transport::{HttpTransport, Transport, ZipPackageTransport};
 
@@ -59,6 +60,32 @@ impl Available {
             Release::Github(_) => "",
         }
     }
+
+    /// The build this release is, for remembering one that failed to start.
+    fn build_id(&self) -> BuildId {
+        match &self.release {
+            Release::Signed(m) => BuildId {
+                version: m.version.clone(),
+                date_tag: m.date_tag.clone(),
+                git_tag: m.git_tag.clone(),
+            },
+            #[cfg(feature = "github")]
+            Release::Github(r) => BuildId {
+                version: r.version.clone(),
+                date_tag: String::new(),
+                git_tag: String::new(),
+            },
+        }
+    }
+}
+
+/// Identifies one build of a release: a build is the same only if all three
+/// match. A GitHub release carries only its version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BuildId {
+    version: String,
+    date_tag: String,
+    git_tag: String,
 }
 
 /// Where an [`Updater`] gets its releases, and with them how it trusts them.
@@ -86,6 +113,10 @@ pub struct Updater {
     source: Source,
     auto_restart: bool,
     restart_hook: Option<RestartHook>,
+    /// Where updates are installed; `None` is the running executable.
+    target: Option<PathBuf>,
+    /// Builds whose restart failed in this process, so they aren't retried.
+    failed: Mutex<Vec<BuildId>>,
 }
 
 impl Updater {
@@ -108,6 +139,7 @@ impl Updater {
             github: None,
             auto_restart: true,
             restart_hook: None,
+            target: None,
         }
     }
 
@@ -164,9 +196,11 @@ impl Updater {
     }
 
     /// Downloads, verifies, and installs `available`, replacing the running
-    /// executable. Does **not** restart. Returns the installed path.
+    /// executable. Does **not** restart, and does not keep the previous binary
+    /// (see [`install_reversible`](Self::install_reversible) for that). Returns
+    /// the installed path.
     pub fn install(&self, available: &Available) -> Result<PathBuf> {
-        let target = selfexe::self_exe();
+        let target = self.target_path();
         self.install_to(available, &target)?;
         Ok(target)
     }
@@ -174,7 +208,47 @@ impl Updater {
     /// Like [`install`](Self::install) but writes to an explicit path (used by
     /// tests and for installing somewhere other than the running binary).
     pub fn install_to(&self, available: &Available, target: &Path) -> Result<()> {
-        let binary = match (&available.release, &self.source) {
+        install::install_bytes(target, &self.fetch(available)?)
+    }
+
+    /// Like [`install`](Self::install), but keeps the previous binary until the
+    /// returned [`Installed`] is committed or rolled back. Lets a program that
+    /// restarts by itself (with [`auto_restart(false)`](UpdaterBuilder::auto_restart))
+    /// try the new build and go back to the previous one if it fails:
+    ///
+    /// ```no_run
+    /// # fn try_new_build(_: &std::path::Path) -> bool { true }
+    /// # fn run(updater: &rsupd::Updater) -> rsupd::Result<()> {
+    /// if let Some(available) = updater.check()? {
+    ///     let installed = updater.install_reversible(&available)?;
+    ///     if try_new_build(installed.path()) {
+    ///         installed.commit();
+    ///     } else {
+    ///         installed.rollback()?;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// [`update`](Self::update) does this by itself around the restart.
+    pub fn install_reversible(&self, available: &Available) -> Result<Installed> {
+        self.install_reversible_to(available, &self.target_path())
+    }
+
+    /// Like [`install_reversible`](Self::install_reversible) but writes to an
+    /// explicit path.
+    pub fn install_reversible_to(&self, available: &Available, target: &Path) -> Result<Installed> {
+        install::install_bytes_reversible(target, &self.fetch(available)?)
+    }
+
+    /// Where updates are installed: the running executable unless overridden.
+    fn target_path(&self) -> PathBuf {
+        self.target.clone().unwrap_or_else(selfexe::self_exe)
+    }
+
+    /// Downloads and verifies the binary of `available`.
+    fn fetch(&self, available: &Available) -> Result<Vec<u8>> {
+        Ok(match (&available.release, &self.source) {
             (Release::Signed(manifest), Source::Signed { transport, .. }) => {
                 let artifact = manifest.artifact_for_host().ok_or_else(|| {
                     Error::NoArtifact(format!(
@@ -199,36 +273,102 @@ impl Updater {
                     "update was found by a different kind of updater".into(),
                 ));
             }
-        };
-        install::install_bytes(target, &binary)
+        })
     }
 
     /// Runs one full update cycle: check, and if a newer release exists, install
     /// it and (unless disabled) restart into it.
     ///
-    /// Returns `Ok(false)` when already up to date. On a successful update with
-    /// auto-restart enabled this normally does not return (the process is
-    /// replaced); if restart somehow returns, the error is propagated. With a
-    /// hook installed by [`UpdaterBuilder::on_restart`], the hook performs the
-    /// restart instead: its error is returned, and `Ok(true)` once it succeeds
-    /// (e.g. after it spawned the new process and handed over to it).
+    /// Returns `Ok(false)` when already up to date. With
+    /// [`auto_restart(false)`](UpdaterBuilder::auto_restart) it installs the
+    /// update like [`install`](Self::install) and returns `Ok(true)`.
+    ///
+    /// Otherwise the previous binary is kept until the restart's outcome is
+    /// known. The default restart re-executes the new binary and does not return
+    /// when that succeeds (on Windows it spawns the new process and exits). With
+    /// a hook installed by [`UpdaterBuilder::on_restart`], the hook performs the
+    /// restart instead, and `update` returns `Ok(true)` once it succeeds (e.g.
+    /// after it spawned the new process and handed over to it), having discarded
+    /// the previous binary.
+    ///
+    /// **If the restart fails** (the hook returns an error, or the re-exec
+    /// fails), the update is rolled back: the previous binary is put back on disk,
+    /// so whatever starts the program next (a supervisor, a reboot) runs the build
+    /// that is still running now, not the one that failed. The error is returned
+    /// and the current process keeps running. That build (same version,
+    /// `date_tag` and `git_tag`) is then remembered as failed: later calls return
+    /// `Ok(false)` instead of installing it again, until a different release is
+    /// published. The memory is per [`Updater`] and is not persisted, so a
+    /// restarted process tries that build once more.
+    ///
+    /// After a successful re-exec the previous binary is still on disk at
+    /// `.<name>.old`, since nothing is left to commit the update. It is harmless:
+    /// nothing runs it, and the next install removes it. The same happens when the
+    /// process dies between installing and the end of the restart.
     pub fn update(&self) -> Result<bool> {
         let Some(available) = self.check()? else {
             return Ok(false);
         };
-        let installed = self.install(&available)?;
-        if self.auto_restart {
-            match &self.restart_hook {
-                Some(hook) => hook(Restart::new(installed))?,
-                None => restart::restart(&installed)?,
+        let build = available.build_id();
+        if self.failed_builds().contains(&build) {
+            // Already logged when it failed.
+            return Ok(false);
+        }
+        if !self.auto_restart {
+            self.install(&available)?;
+            return Ok(true);
+        }
+        let installed = self.install_reversible(&available)?;
+        let restart = Restart::new(installed.path());
+        let outcome = match &self.restart_hook {
+            Some(hook) => hook(restart),
+            None => restart::default_restart(restart),
+        };
+        match outcome {
+            Ok(()) => {
+                installed.commit();
+                if self.restart_hook.is_none() {
+                    // The default restart only returns success after spawning the
+                    // new process (Windows), which this one makes way for.
+                    std::process::exit(0);
+                }
+                Ok(true)
+            }
+            Err(e) => {
+                let path = installed.path().to_path_buf();
+                let version = available.version();
+                match installed.rollback() {
+                    Ok(()) => log_warn(&format!(
+                        "[rsupd] restart into {version} failed: {e}; restored the previous \
+                         binary, and will not retry this build until a different release appears"
+                    )),
+                    Err(re) => log_warn(&format!(
+                        "[rsupd] restart into {version} failed: {e}; restoring the previous \
+                         binary also failed ({re}), so {} still holds the new build; will not \
+                         retry this build until a different release appears",
+                        path.display()
+                    )),
+                }
+                self.failed_builds().push(build);
+                Err(e)
             }
         }
-        Ok(true)
+    }
+
+    /// The builds that failed to restart, see [`update`](Self::update).
+    fn failed_builds(&self) -> std::sync::MutexGuard<'_, Vec<BuildId>> {
+        // The list stays consistent even if a holder panicked.
+        self.failed.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Spawns a background thread that runs [`update`](Self::update) immediately
     /// (when `immediate`) and then every [`DEFAULT_INTERVAL`], stopping once an
     /// update has been applied. Returns the thread handle.
+    ///
+    /// A failed update is logged and retried at the next interval, except for a
+    /// failed restart: that update is rolled back and its build is skipped until
+    /// a different release appears (see [`update`](Self::update)), so a build
+    /// that does not start is not reinstalled every interval.
     pub fn spawn_auto_update(self, immediate: bool) -> std::thread::JoinHandle<()> {
         self.spawn_auto_update_every(immediate, DEFAULT_INTERVAL)
     }
@@ -292,6 +432,7 @@ pub struct UpdaterBuilder {
     github: Option<github::GithubSource>,
     auto_restart: bool,
     restart_hook: Option<RestartHook>,
+    target: Option<PathBuf>,
 }
 
 impl UpdaterBuilder {
@@ -398,14 +539,40 @@ impl UpdaterBuilder {
     ///     .build();
     /// ```
     ///
-    /// Returning an error aborts the restart: [`Updater::update`] returns it and
-    /// the current process keeps running (the new binary is already installed on
-    /// disk). Has no effect with [`auto_restart(false)`](Self::auto_restart).
+    /// The hook runs while the previous binary is still kept aside, and its
+    /// result decides what stays on disk:
+    ///
+    /// - `Ok(())` commits the update: the previous binary is discarded and
+    ///   [`Updater::update`] returns `Ok(true)`.
+    /// - An error aborts the restart and **rolls the update back**: the previous
+    ///   binary is restored in place of the new one, [`Updater::update`] returns
+    ///   the error, and the current process keeps running. That build is then
+    ///   skipped by this updater until a different release appears, so
+    ///   [`Updater::spawn_auto_update`] does not reinstall it every interval.
+    ///
+    /// So a hook can start the new process, watch it for a while (say, a
+    /// probation period after it took over), and return an error if it fails,
+    /// for the current process to resume service on the binary it runs from.
+    /// A hook that returns an error should have stopped the new process by then.
+    /// The new process should not install an update of its own before the hook
+    /// returns, since that would replace the previous binary kept for the
+    /// rollback.
+    ///
+    /// Has no effect with [`auto_restart(false)`](Self::auto_restart).
     pub fn on_restart<F>(mut self, hook: F) -> Self
     where
         F: Fn(Restart) -> Result<()> + Send + Sync + 'static,
     {
         self.restart_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Installs updates at `path` instead of over the running executable, and
+    /// restarts into it. For tests: [`Updater::update`] then never touches the
+    /// running binary.
+    #[doc(hidden)]
+    pub fn install_target(mut self, path: impl Into<PathBuf>) -> Self {
+        self.target = Some(path.into());
         self
     }
 
@@ -468,6 +635,8 @@ impl UpdaterBuilder {
             source,
             auto_restart: self.auto_restart,
             restart_hook: self.restart_hook,
+            target: self.target,
+            failed: Mutex::new(Vec::new()),
         })
     }
 }

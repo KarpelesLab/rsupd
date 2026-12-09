@@ -163,6 +163,24 @@ impl Restart {
     }
 }
 
+/// The restart [`Updater::update`](crate::Updater::update) performs without a
+/// hook. Like [`restart`], except that on Windows it returns `Ok` after spawning
+/// the new process instead of exiting, so the caller can commit the update
+/// first. Elsewhere it only returns on failure.
+pub(crate) fn default_restart(restart: Restart) -> Result<()> {
+    #[cfg(any(unix, target_os = "fullrust"))]
+    return Err(restart.exec());
+    #[cfg(windows)]
+    return restart.spawn().map(drop);
+    #[cfg(not(any(unix, windows, target_os = "fullrust")))]
+    {
+        let _ = restart;
+        Err(Error::Other(
+            "restart not supported on this platform".into(),
+        ))
+    }
+}
+
 /// Re-executes `self_exe` with the current process arguments.
 #[cfg(any(unix, target_os = "fullrust"))]
 pub fn restart(self_exe: &Path) -> Result<()> {
