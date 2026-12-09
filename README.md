@@ -144,7 +144,27 @@ freshly installed binary and starts it the way you need:
     })
 ```
 
-A hook returning an error aborts the restart and the current process keeps running.
+The previous binary is kept aside (as `.<name>.old`) until the hook returns. When it returns `Ok`,
+the previous binary is deleted. When it returns an error, the restart is aborted and the update is
+**rolled back**: the previous binary is put back in place, `update()` returns the error, and the
+current process keeps running. A later restart by a supervisor or a reboot then runs the build that
+worked, not the one that failed. So a hook can start the new process, watch it through a probation
+period, and return an error if it fails. The same rollback happens when the default re-exec fails.
+
+The updater also remembers the build that failed (same version, date tag and git tag). It logs the
+failure once, and later `update()` calls and the `spawn_auto_update()` loop skip that build rather
+than reinstalling it every hour. Any different release is tried as usual. This memory is in-process
+only: after the program is restarted it tries that build once more, which also gives a build that
+failed for a transient reason a second chance.
+
+A `.<name>.old` can outlive an update: after a successful re-exec, nothing is left to delete it, and
+the same is true if the process dies before the restart completes. Nothing runs it, and the next
+install deletes it. The new process must not install an update of its own while the hook is still
+running, because that would replace the binary kept for the rollback.
+
+Without auto-restart, `install()` replaces the binary and deletes the previous one right away, as
+before. To try the new build yourself first, use `install_reversible()`, which returns a handle with
+`commit()` and `rollback()`.
 
 ### 4. Verify, then ship
 
@@ -385,9 +405,10 @@ The minimal integration is in [Getting started](#getting-started) above. A few d
   (default `true`). With the `github` feature, `.github("owner/repo")` replaces the fingerprint and transport altogether —
   see [updating from GitHub Releases](#alternative-update-from-github-releases-open-source).
 - **Applying updates:** `check()` returns an `Available` (`.version()`, `.git_tag()`) without
-  touching disk; `install(&available)` swaps the binary in place; `update()` does check + install
-  (+ restart unless disabled); `spawn_auto_update(immediate)` runs that on an hourly background
-  thread.
+  touching disk; `install(&available)` swaps the binary in place; `install_reversible(&available)`
+  does the same but keeps the previous binary until you `commit()` or `rollback()`; `update()` does
+  check + install (+ restart unless disabled, rolling back if the restart fails);
+  `spawn_auto_update(immediate)` runs that on an hourly background thread.
 - **Target selection:** `rsupd::TARGET` is the running build's exact triple (captured by
   `build.rs`); the updater matches the artifact by it (or the compact `os_arch` label), falling
   back to `darwin_universal` on macOS.
